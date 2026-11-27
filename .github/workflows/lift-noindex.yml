@@ -1,0 +1,139 @@
+# One-time job: remove the "noindex" robots and googlebot meta tags from every page
+# EXCEPT the private pages listed in KEEP below, and any page inside an "analytics" or
+# "recruitment" folder (at any depth).  Version 0.3 - works whether the site lives in
+# public/ or in the repo root, so it can be used in any Orakle site repo.
+#
+# Put this file in the repo at
+#   .github/workflows/lift-noindex.yml
+# then: Actions tab -> "Lift noindex" -> Run workflow.
+#   1st run: leave "apply" as "no"  -> dry run: nothing is committed, you get a report.
+#   2nd run: type YES               -> the same change is committed to main in ONE commit.
+# Delete this file afterwards.
+#
+# What it removes: only whole lines that are
+#   <meta name="robots" content="noindex...">   or
+#   <meta name="googlebot" content="noindex...">
+# Nothing else on any page is touched (referrer, analytics, scripts, layout stay as they are).
+name: "Lift noindex"
+
+on:
+  workflow_dispatch:
+    inputs:
+      apply:
+        description: 'Type YES to commit the change (anything else = dry run, report only)'
+        required: true
+        default: "no"
+
+permissions:
+  contents: write
+
+jobs:
+  lift-noindex:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Remove the noindex lines (private pages kept)
+        run: |
+          python3 - <<'PY'
+          import os, re, pathlib
+
+          # Pages that must stay hidden from search. Matched by file name, anywhere in the site.
+          KEEP = {
+              "404.html",
+              # reports and dashboards
+              "orakle-ahus-report-locked.html",
+              "oraklemdrgnreport-locked.html",
+              "orakle-npc-l4-dashboard-locked.html",
+              "harbour-quartz-paris-sienna-trestle-locked2.1.html",
+              "harbour-quartz-paris-sienna-trestle-locked2.2.html",
+              "orakle-kamada-vzv-report-locked.html",
+              # recruitment
+              "orakle-induction.html",
+              "orakle-mw-admin.html",
+              "orakle-mw-assessment-download-only.html",
+              "orakle-mw-assessment.html",
+          }
+          KEEP_FOLDERS = ("analytics", "recruitment")   # every page inside a folder with one of these names keeps its tags
+          SKIP_FOLDERS = (".git", ".github", "node_modules")
+
+          # The site folder: public/ if the repo has one, otherwise the repo root.
+          ROOT = pathlib.Path("public") if pathlib.Path("public").is_dir() else pathlib.Path(".")
+
+          # A whole line holding only a robots/googlebot meta tag whose content contains noindex.
+          LINE = re.compile(
+              rb'^[ \t]*<meta\s+name=["\'](?:robots|googlebot)["\']\s+content=["\'][^"\']*noindex[^"\']*["\']\s*/?>[ \t]*\r?\n',
+              re.I | re.M)
+          # Any robots/googlebot noindex tag at all, in any attribute order (used only to spot leftovers).
+          ANY = re.compile(
+              rb'<meta\b(?=[^>]*name=["\'](?:robots|googlebot)["\'])(?=[^>]*content=["\'][^"\']*noindex)[^>]*>',
+              re.I)
+
+          changed, kept, clean, manual = [], [], [], []
+          for p in sorted(ROOT.rglob("*.html")):
+              parts = [x.lower() for x in p.parts[:-1]]
+              if any(x in SKIP_FOLDERS for x in parts):
+                  continue
+              path = p.as_posix()
+              if p.name in KEEP or any(x in KEEP_FOLDERS for x in parts):
+                  kept.append(path); continue
+              b = p.read_bytes()                        # bytes: line endings and encoding untouched
+              new, n = LINE.subn(b"", b)
+              if n:
+                  p.write_bytes(new)
+                  changed.append(f"{path}  ({n} line{'s' if n > 1 else ''} removed)")
+              if ANY.search(new):
+                  manual.append(path)                   # a noindex tag this job could not safely remove
+              elif not n:
+                  clean.append(path)
+
+          # Host-level rules that would override the page tags.
+          headers = []
+          for h in pathlib.Path(".").rglob("_headers"):
+              if ".git" in h.parts: continue
+              for i, line in enumerate(h.read_text(errors="ignore").splitlines(), 1):
+                  if "x-robots-tag" in line.lower():
+                      headers.append(f"{h.as_posix()} line {i}: {line.strip()}")
+
+          found = {pathlib.Path(k).name for k in kept}
+          missing = sorted(KEEP - found)
+          lines = [
+            "## Lift noindex",
+            f"- Site folder scanned: **{ROOT.as_posix()}**",
+            f"- **{len(changed)}** pages have the noindex lines removed",
+            f"- **{len(kept)}** private pages kept as they are (listed below)",
+            f"- **{len(clean)}** pages had no noindex line and were left alone",
+            f"- **{len(manual)}** pages still have a noindex tag this job could not safely remove (listed below - send these to Claude)",
+            f"- **{len(headers)}** X-Robots-Tag rules found in _headers files (listed below - these can hide pages even without the meta tag)",
+            f"- **{len(missing)}** names on the keep list are not in this repo (nothing to do for them)",
+            "", "### Kept (still noindex)", *[f"- {x}" for x in kept],
+            "", "### Needs a manual look", *[f"- {x}" for x in manual],
+            "", "### X-Robots-Tag rules in _headers", *[f"- {x}" for x in headers],
+            "", "### Keep-list names not found in this repo", *[f"- {x}" for x in missing],
+            "", "### Already open, left alone", *[f"- {x}" for x in clean],
+            "", "### Changed", *[f"- {x}" for x in changed],
+          ]
+          open(os.environ["GITHUB_STEP_SUMMARY"], "a").write("\n".join(lines) + "\n")
+          print("\n".join(lines[:9]))
+          PY
+
+      - name: Check every change is only removed lines in .html pages, and no kept page changed
+        run: |
+          git diff --numstat | awk '
+            $3 !~ /\.html$/ { bad = 1; print "Changed a non-page file: " $0 }
+            $1 != 0 || $2 < 1 || $2 > 2 { bad = 1; print "Unexpected change: " $0 }
+            END { exit bad }'
+          if git diff --name-only | grep -iE '(^|/)(404\.html|[^/]*-locked[^/]*\.html|orakle-induction\.html|orakle-mw-[^/]*\.html)$|(^|/)(analytics|recruitment)/'; then
+            echo "A kept page was changed - stopping."; exit 1
+          fi
+          echo "Every changed page lost only its robots/googlebot noindex line(s); nothing was added; kept pages untouched."
+
+      - name: Commit (only when apply = YES)
+        if: ${{ github.event.inputs.apply == 'YES' }}
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898799+github-actions[bot]@users.noreply.github.com"
+          git add -A -- '*.html'
+          git diff --cached --quiet && { echo "Nothing to commit."; exit 0; }
+          git commit -m "Lift noindex: remove robots/googlebot noindex meta from public pages (private reports, analytics, recruitment and 404 kept)"
+          git push
